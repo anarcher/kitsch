@@ -89,6 +89,10 @@ func New(pathToGit string, folder string) Git {
 	}
 
 	dotGitPath := filepath.Join(gitRoot, ".git")
+
+	// Handle worktree: .git might be a file pointing to the actual git directory
+	dotGitPath = resolveGitDir(dotGitPath)
+
 	dotGitFs := osfs.New(dotGitPath)
 	storer := filesystem.NewStorage(dotGitFs, cache.NewObjectLRUDefault())
 
@@ -107,6 +111,36 @@ func FindGitRoot(cwd string) string {
 		return filepath.Dir(gitFolder)
 	}
 	return ""
+}
+
+// resolveGitDir returns the actual git directory path.
+// For regular repos, this returns the input path.
+// For worktrees, .git is a file containing "gitdir: <path>",
+// and we return that path.
+func resolveGitDir(dotGitPath string) string {
+	info, err := os.Stat(dotGitPath)
+	if err != nil || info.IsDir() {
+		// Regular directory or error, return as-is
+		return dotGitPath
+	}
+
+	// Worktree: .git is a file containing "gitdir: <path>"
+	content, err := os.ReadFile(dotGitPath)
+	if err != nil {
+		return dotGitPath
+	}
+
+	gitdirLine := strings.TrimSpace(string(content))
+	if !strings.HasPrefix(gitdirLine, "gitdir: ") {
+		return dotGitPath
+	}
+
+	gitdir := strings.TrimPrefix(gitdirLine, "gitdir: ")
+	if !filepath.IsAbs(gitdir) {
+		gitdir = filepath.Join(filepath.Dir(dotGitPath), gitdir)
+	}
+
+	return gitdir
 }
 
 // git will run a git command in the root folder of the git repository.
