@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/go-git/go-billy/v5/osfs"
 	"github.com/go-git/go-git/v5/plumbing"
@@ -130,7 +131,26 @@ func (g *gitUtils) RepoRoot() string {
 }
 
 func (g *gitUtils) GetStashCount() (int, error) {
+	// First, try the standard path using the mock-able filesystem
 	file, err := g.fsys.Open(".git/logs/refs/stash")
+	if err == nil {
+		defer file.Close()
+		return countLines(file)
+	}
+
+	// If error is "not a directory", this might be a git worktree
+	// In worktrees, .git is a file, and stash is in the main repo
+	if os.IsNotExist(err) {
+		return 0, nil
+	}
+
+	// Try worktree path resolution
+	stashPath := g.resolveWorktreeStashPath()
+	if stashPath == "" {
+		return 0, err
+	}
+
+	file2, err := os.Open(stashPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, nil
@@ -138,8 +158,52 @@ func (g *gitUtils) GetStashCount() (int, error) {
 		return 0, err
 	}
 
-	defer file.Close()
-	return countLines(file)
+	defer file2.Close()
+	return countLines(file2)
+}
+
+// resolveWorktreeStashPath returns the path to the stash log file for git worktrees.
+// Returns empty string if this is not a worktree or resolution fails.
+func (g *gitUtils) resolveWorktreeStashPath() string {
+	dotGitPath := filepath.Join(g.repoRoot, ".git")
+
+	// Check if .git is a file (worktree)
+	info, err := os.Stat(dotGitPath)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+
+	// Worktree: .git is a file containing "gitdir: <path>"
+	content, err := os.ReadFile(dotGitPath)
+	if err != nil {
+		return ""
+	}
+
+	// Parse gitdir path
+	gitdirLine := strings.TrimSpace(string(content))
+	if !strings.HasPrefix(gitdirLine, "gitdir: ") {
+		return ""
+	}
+
+	gitdir := strings.TrimPrefix(gitdirLine, "gitdir: ")
+	if !filepath.IsAbs(gitdir) {
+		gitdir = filepath.Join(g.repoRoot, gitdir)
+	}
+
+	// Read commondir file to find the main .git directory
+	commondirPath := filepath.Join(gitdir, "commondir")
+	commondirContent, err := os.ReadFile(commondirPath)
+	if err != nil {
+		// No commondir, use gitdir directly
+		return filepath.Join(gitdir, "logs", "refs", "stash")
+	}
+
+	commondir := strings.TrimSpace(string(commondirContent))
+	if !filepath.IsAbs(commondir) {
+		commondir = filepath.Join(gitdir, commondir)
+	}
+
+	return filepath.Join(commondir, "logs", "refs", "stash")
 }
 
 func (g *gitUtils) GetUpstream(branch string) string {
